@@ -3,6 +3,7 @@
 use crate::{profile::Profile, Result};
 use std::{
     env, fs,
+    io::ErrorKind,
     os::unix::{fs::PermissionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
@@ -24,7 +25,7 @@ pub fn path(profile: &Profile) -> Result<std::ffi::OsString> {
     ])?)
 }
 
-/// All shell and package-manager processes must go through this function.
+/// All profile processes use this environment.
 /// The caller's environment is not changed: Command configures the child.
 pub fn command(profile: &Profile, program: impl AsRef<Path>) -> Result<Command> {
     let mut cmd = Command::new(program.as_ref());
@@ -36,6 +37,8 @@ pub fn command(profile: &Profile, program: impl AsRef<Path>) -> Result<Command> 
     cmd.env_clear()
         .current_dir(profile.home())
         .env("HOME", profile.home())
+        // macOS Foundation uses this override for NSHomeDirectory and related paths.
+        .env("CFFIXED_USER_HOME", profile.home())
         .env("ZDOTDIR", profile.home())
         .env("SHELL", "/bin/zsh")
         .env("PATH", path(profile)?)
@@ -95,6 +98,96 @@ pub fn exec(profile: &Profile, program: &str, args: &[String]) -> Result<i32> {
     Ok(exit_code(status))
 }
 
+fn profile_application_by_id(profile: &Profile, bundle_id: &str) -> Result<Option<PathBuf>> {
+    let entries = match fs::read_dir(profile.applications()) {
+        Ok(entries) => entries,
+        // Profiles created before application launching may not have this directory.
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut found = None;
+    for entry in entries {
+        let app = entry?.path();
+        let is_bundle = app.extension().and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+        if !is_bundle || !app.is_dir() {
+            continue;
+        }
+        let info = Command::new("/usr/bin/plutil")
+            .args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
+            .arg(app.join("Contents/Info.plist"))
+            .output()?;
+        if info.status.success() && String::from_utf8_lossy(&info.stdout).trim() == bundle_id {
+            if found.is_some() {
+                return Err(format!("Multiple applications have bundle ID '{bundle_id}'; specify a path.").into());
+            }
+            found = Some(app);
+        }
+    }
+    Ok(found)
+}
+
+pub fn open_application(
+    profile: &Profile,
+    application: &str,
+    by_id: bool,
+    args: &[String],
+) -> Result<i32> {
+    if !cfg!(target_os = "macos") {
+        return Err("Opening applications is only supported on macOS.".into());
+    }
+    if application.is_empty() {
+        return Err("Missing application".into());
+    }
+
+    let mut cmd = command(profile, "/usr/bin/open")?;
+    // Launch a new instance so LaunchServices does not reuse a host app with
+    // another environment. Apps can still enforce their own single-instance policy.
+    cmd.arg("-n");
+    if by_id {
+        if let Some(local_app) = profile_application_by_id(profile, application)? {
+            cmd.arg("-a").arg(local_app);
+        } else {
+            cmd.args(["-b", application]);
+        }
+    } else {
+        let app = Path::new(application);
+        let target = if application.contains('/') {
+            // As with macOS open, relative application paths start from the caller's cwd.
+            env::current_dir()?.join(app)
+        } else {
+            let local_name = if application.to_ascii_lowercase().ends_with(".app") {
+                application.to_owned()
+            } else {
+                format!("{application}.app")
+            };
+            let local_app = profile.applications().join(local_name);
+            if local_app.is_dir() { local_app } else { app.to_path_buf() }
+        };
+        cmd.arg("-a").arg(target);
+    }
+
+    // Pass each profile variable explicitly to the launched application.
+    let assignments: Vec<_> = cmd.get_envs().filter_map(|(key, value)| {
+        value.map(|value| {
+            let mut assignment = key.to_os_string();
+            assignment.push("=");
+            assignment.push(value);
+            assignment
+        })
+    }).collect();
+    // Let open resolve registered apps using the ordinary macOS login session.
+    // The profile environment belongs to the launched app, not LaunchServices.
+    cmd.env_clear();
+    for assignment in assignments {
+        cmd.arg("--env").arg(assignment);
+    }
+    if !args.is_empty() {
+        cmd.arg("--args").args(args);
+    }
+    Ok(exit_code(cmd.status()?))
+}
+
 pub fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or_else(|| status.signal().map(|n| 128 + n).unwrap_or(1))
 }
@@ -113,5 +206,16 @@ mod tests {
         assert_eq!(entries[1], profile.brew().join("bin"));
         assert!(!entries.contains(&PathBuf::from("/usr/local/bin")));
         assert!(!entries.contains(&PathBuf::from("/opt/homebrew/bin")));
+    }
+
+    #[test]
+    fn command_overrides_posix_and_foundation_home() {
+        let root = PathBuf::from("/Users/test/.envbox/profiles");
+        let profile = Profile { name: "work".into(), dir: root.join("work"), root };
+        let cmd = command(&profile, "/usr/bin/printenv").unwrap();
+        let home = profile.home();
+        for key in ["HOME", "CFFIXED_USER_HOME"] {
+            assert!(cmd.get_envs().any(|(name, value)| name == key && value == Some(home.as_os_str())));
+        }
     }
 }

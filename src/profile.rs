@@ -78,6 +78,7 @@ impl Profile {
         for path in profile.required_dirs() {
             private_dir(&path)?;
         }
+        private_dir(&profile.applications())?;
         fs::write(profile.home().join(".zshrc"), include_str!("profile.zsh"))?;
         // Let a bare 'envbox' command work inside the profile as well.
         let exe = env::current_exe()?.canonicalize()?;
@@ -111,6 +112,7 @@ impl Profile {
     }
 
     pub fn home(&self) -> PathBuf { self.dir.join("home") }
+    pub fn applications(&self) -> PathBuf { self.home().join("Applications") }
     pub fn bin(&self) -> PathBuf { self.dir.join("bin") }
     pub fn brew(&self) -> PathBuf { self.dir.join("homebrew") }
     pub fn brew_bin(&self) -> PathBuf { self.brew().join("bin/brew") }

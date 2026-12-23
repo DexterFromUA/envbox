@@ -10,13 +10,14 @@ use std::{env, error, path::Path, process::ExitCode};
 pub type Error = Box<dyn error::Error>;
 pub type Result<T> = std::result::Result<T, Error>;
 
-const HELP: &str = r#"envbox 0.1 — native macOS CLI profiles
+const HELP: &str = r#"envbox 0.2 — native macOS application profiles
 
 USAGE
   envbox create <name> [--brew]
   envbox install-brew <name>
   envbox enter <name>
   envbox exec <name> [--] <command> [args...]
+  envbox open <name> [--bundle-id] <application> [-- args...]
   envbox list
   envbox current
   envbox info <name>
@@ -83,6 +84,19 @@ fn run(args: &[String]) -> Result<i32> {
             let (program, argv) = command_args.split_first().ok_or("Missing executable")?;
             return runtime::exec(&p, program, argv);
         }
+        "open" if rest.len() >= 2 => {
+            let p = Profile::open(&rest[0])?;
+            let app_args = &rest[1..];
+            let by_id = app_args.first().is_some_and(|arg| arg == "--bundle-id");
+            let (application, argv) = app_args[usize::from(by_id)..]
+                .split_first().ok_or("Missing application")?;
+            let argv = match argv.split_first() {
+                None => argv,
+                Some((separator, tail)) if separator == "--" => tail,
+                _ => return Err("Application arguments must follow --".into()),
+            };
+            return runtime::open_application(&p, application, by_id, argv);
+        }
         "list" if rest.is_empty() => {
             let active = runtime::active();
             let profiles = profile::list()?;
@@ -97,6 +111,7 @@ fn run(args: &[String]) -> Result<i32> {
             let p = Profile::open(&rest[0])?;
             println!("Name:     {}", p.name);
             println!("Home:     {}", p.home().display());
+            println!("Apps:     {}", p.applications().display());
             println!("Profile:  {}", p.dir.display());
             println!("Brew:     {}", p.brew().display());
             println!("PATH:     {}", runtime::path(&p)?.to_string_lossy());
