@@ -1,4 +1,4 @@
-# Envbox 0.2 — нативные окружения приложений macOS
+# Envbox 0.3 — нативные окружения приложений macOS
 
 Rust-проект для запуска CLI и графических приложений в отдельных профилях без новой
 учётной записи, Docker или виртуальной машины. Rust 1.74+, без внешних
@@ -43,7 +43,7 @@ Cargo обычно устанавливает бинарник в `~/.cargo/bin`
 
 ```sh
 envbox create work
-envbox enter work
+envbox work
 envbox current
 echo "$HOME"
 echo "$PATH"
@@ -55,9 +55,29 @@ envbox current
 В новом профиле обычный Homebrew должен исчезнуть из поиска команд.
 `exit` закрывает дочерний Zsh и возвращает тебя в исходную оболочку.
 
-`envbox enter` не устанавливает пакеты и не изменяет глобальный ~/.zshrc.
+`envbox work` — короткая форма `envbox enter work`. Вход не устанавливает
+пакеты и не изменяет глобальный ~/.zshrc.
 Это отдельный процесс, поэтому два терминала могут работать с разными
 профилями одновременно.
+
+Внутри профиля повторять его имя не нужно:
+
+```sh
+envbox work
+envbox info
+envbox doctor
+envbox install-brew
+envbox exec -- git --version
+envbox open TextEdit
+envbox export work.envbox
+exit
+```
+
+Явное имя профиля позволяет обратиться к другому окружению, например
+`envbox open personal TextEdit`. Если имя команды, приложения или файла
+совпадает с существующим профилем, `--` перед аргументами указывает использовать
+текущий профиль: `envbox exec -- work` или `envbox export -- work`.
+Для профиля с именем встроенной команды используется `envbox enter <name>`.
 
 ### Графические приложения
 
@@ -102,7 +122,7 @@ xcode-select --install
 ```sh
 envbox install-brew work
 envbox doctor work
-envbox enter work
+envbox work
 brew --prefix
 brew install gh
 gh auth login
@@ -112,7 +132,7 @@ exit
 Или создай профиль и запроси установку одной командой:
 ```sh
 envbox create personal --brew
-envbox enter personal
+envbox personal
 brew --prefix
 brew install gh
 exit
@@ -150,7 +170,7 @@ Envbox никогда не запускает sudo и не использует 
 | `envbox create work` | Создать чистый профиль |
 | `envbox create work --brew` | Создать профиль и установить отдельный brew |
 | `envbox install-brew work` | Установить/обновить отдельный Homebrew |
-| `envbox enter work` | Войти в профиль |
+| `envbox work` | Войти в профиль (также доступно `envbox enter work`) |
 | `envbox exec work -- git --version` | Запустить команду без интерактивного Zsh |
 | `envbox open work "My App"` | Запустить графическое приложение с окружением профиля |
 | `envbox list` | Список профилей |
@@ -161,6 +181,10 @@ Envbox никогда не запускает sudo и не использует 
 | `envbox import work.envbox new-work` | Создать новый профиль, восстановить формулы |
 | `envbox clone work new-work` | Создать копию списка формул, без токенов |
 | `envbox delete work --yes` | Удалить профиль с его локальными данными |
+
+Внутри окружения имя можно опустить в `install-brew`, `exec`, `open`, `info`,
+`doctor`, `export` и `clone`. Для `clone` указывается имя нового профиля.
+Удаление текущего профиля возможно только после выхода из него.
 
 Экспорт без пути печатает манифест в stdout. Экспорт в файл не
 перезаписывает существующий файл. Импорт и clone могут скачивать код

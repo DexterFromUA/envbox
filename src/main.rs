@@ -10,23 +10,27 @@ use std::{env, error, path::Path, process::ExitCode};
 pub type Error = Box<dyn error::Error>;
 pub type Result<T> = std::result::Result<T, Error>;
 
-const HELP: &str = r#"envbox 0.2 — native macOS application profiles
+const HELP: &str = r#"envbox 0.3 — native macOS application profiles
 
 USAGE
+  envbox <name>
   envbox create <name> [--brew]
-  envbox install-brew <name>
-  envbox enter <name>
-  envbox exec <name> [--] <command> [args...]
-  envbox open <name> [--bundle-id] <application> [-- args...]
+  envbox install-brew [name]
+  envbox enter [name]
+  envbox exec [name] [--] <command> [args...]
+  envbox open [name] [--bundle-id] <application> [-- args...]
   envbox list
   envbox current
-  envbox info <name>
+  envbox info [name]
   envbox doctor [name]
-  envbox export <name> [file]
+  envbox export [name] [file]
   envbox import <file> [new-name]
-  envbox clone <name> <new-name>
-  envbox delete <name> --yes
+  envbox clone [name] <new-name>
+  envbox delete [name] --yes
 
+A profile name by itself enters that profile.
+Inside a profile, [name] defaults to the active profile.
+For exec, open and export, use -- to force the active profile if ambiguous.
 'create' is local-only unless --brew is supplied.
 'import' and 'clone' reinstall formulae, not credentials.
 'exit' leaves an interactive profile.
@@ -50,6 +54,35 @@ fn main() -> ExitCode {
     }
 }
 
+fn profile_arg(name: Option<&str>) -> Result<Profile> {
+    let active = runtime::active();
+    let name = name.or_else(|| (active != "default").then_some(active.as_str()))
+        .ok_or("Specify a profile name or enter a profile first.")?;
+    Profile::open(name)
+}
+
+// Commands with a variable number of arguments accept an explicit existing
+// profile or use the active one. A leading -- forces the active profile.
+fn profile_with_args(args: &[String], required_tail: usize) -> Result<(Profile, &[String])> {
+    let active = runtime::active();
+    if active == "default" {
+        let (name, tail) = args.split_first()
+            .ok_or("Specify a profile name or enter a profile first.")?;
+        return Ok((Profile::open(name)?, tail));
+    }
+    if let Some((first, tail)) = args.split_first() {
+        if first == "--" {
+            return Ok((Profile::open(&active)?, tail));
+        }
+        if tail.len() >= required_tail {
+            if let Ok(profile) = Profile::open(first) {
+                return Ok((profile, tail));
+            }
+        }
+    }
+    Ok((Profile::open(&active)?, args))
+}
+
 fn run(args: &[String]) -> Result<i32> {
     // Split command and arguments. No external parsing library is required.
     let Some((command, rest)) = args.split_first() else {
@@ -67,15 +100,14 @@ fn run(args: &[String]) -> Result<i32> {
                 brew::install(&p)?;
             }
         }
-        "install-brew" if rest.len() == 1 => {
-            let p = Profile::open(&rest[0])?;
+        "install-brew" if rest.len() <= 1 => {
+            let p = profile_arg(rest.first().map(String::as_str))?;
             brew::install(&p)?;
             println!("Homebrew ready: {}", p.brew().display());
         }
-        "enter" if rest.len() == 1 => return runtime::enter(&Profile::open(&rest[0])?),
-        "exec" if rest.len() >= 2 => {
-            let p = Profile::open(&rest[0])?;
-            let command_args = &rest[1..];
+        "enter" if rest.len() <= 1 => return runtime::enter(&profile_arg(rest.first().map(String::as_str))?),
+        "exec" => {
+            let (p, command_args) = profile_with_args(rest, 1)?;
             let command_args = if command_args.first().map(String::as_str) == Some("--") {
                 &command_args[1..]
             } else {
@@ -84,9 +116,8 @@ fn run(args: &[String]) -> Result<i32> {
             let (program, argv) = command_args.split_first().ok_or("Missing executable")?;
             return runtime::exec(&p, program, argv);
         }
-        "open" if rest.len() >= 2 => {
-            let p = Profile::open(&rest[0])?;
-            let app_args = &rest[1..];
+        "open" => {
+            let (p, app_args) = profile_with_args(rest, 1)?;
             let by_id = app_args.first().is_some_and(|arg| arg == "--bundle-id");
             let (application, argv) = app_args[usize::from(by_id)..]
                 .split_first().ok_or("Missing application")?;
@@ -107,8 +138,8 @@ fn run(args: &[String]) -> Result<i32> {
             }
         }
         "current" if rest.is_empty() => println!("{}", runtime::active()),
-        "info" if rest.len() == 1 => {
-            let p = Profile::open(&rest[0])?;
+        "info" if rest.len() <= 1 => {
+            let p = profile_arg(rest.first().map(String::as_str))?;
             println!("Name:     {}", p.name);
             println!("Home:     {}", p.home().display());
             println!("Apps:     {}", p.applications().display());
@@ -117,10 +148,19 @@ fn run(args: &[String]) -> Result<i32> {
             println!("PATH:     {}", runtime::path(&p)?.to_string_lossy());
             println!("Status:   {}", if p.has_brew() { "brew present" } else { "no brew" });
         }
-        "doctor" if rest.len() <= 1 => doctor(rest.first().map(String::as_str))?,
-        "export" if rest.len() == 1 || rest.len() == 2 => {
-            let snapshot = Snapshot::capture(&Profile::open(&rest[0])?)?;
-            if let Some(file) = rest.get(1) {
+        "doctor" if rest.len() <= 1 => {
+            let active = runtime::active();
+            let name = rest.first().map(String::as_str)
+                .or_else(|| (active != "default").then_some(active.as_str()));
+            doctor(name)?;
+        }
+        "export" if rest.len() <= 2 => {
+            let (p, files) = profile_with_args(rest, 0)?;
+            if files.len() > 1 {
+                return Err("Specify one output file for export.".into());
+            }
+            let snapshot = Snapshot::capture(&p)?;
+            if let Some(file) = files.first() {
                 snapshot.write(Path::new(file))?;
                 println!("Manifest written: {file}");
             } else {
@@ -134,19 +174,32 @@ fn run(args: &[String]) -> Result<i32> {
             let p = manifest.recreate(name)?;
             println!("Imported: {}", p.name);
         }
-        "clone" if rest.len() == 2 => {
-            let manifest = Snapshot::capture(&Profile::open(&rest[0])?)?;
-            let p = manifest.recreate(&rest[1])?;
+        "clone" if rest.len() == 1 || rest.len() == 2 => {
+            let (target, source) = rest.split_last().ok_or("Missing target profile")?;
+            let manifest = Snapshot::capture(&profile_arg(source.first().map(String::as_str))?)?;
+            let p = manifest.recreate(target)?;
             println!("Cloned package manifest into: {}", p.name);
         }
-        "delete" if rest.len() == 2 && rest[1] == "--yes" => {
-            let p = Profile::open(&rest[0])?;
-            eprintln!("Deleting {}", p.dir.display());
+        "delete" => {
+            let (name, confirmed) = match rest {
+                [] => (None, false),
+                [flag] if flag == "--yes" => (None, true),
+                [name] => (Some(name.as_str()), false),
+                [name, flag] if flag == "--yes" => (Some(name.as_str()), true),
+                _ => return Err("Usage: envbox delete [name] --yes".into()),
+            };
+            let p = profile_arg(name)?;
+            if !confirmed {
+                return Err(format!("Would delete {} including its local credentials and packages. Re-run with --yes only after closing all its sessions.", p.dir.display()).into());
+            }
+            let dir = p.dir.clone();
             p.remove()?;
+            println!("Deleted {}", dir.display());
         }
-        "delete" if rest.len() == 1 => {
-            let p = Profile::open(&rest[0])?;
-            return Err(format!("Would delete {} including its local credentials and packages. Re-run with --yes only after closing all its sessions.", p.dir.display()).into());
+        // Built-in command names remain available even when a profile has that name.
+        name if rest.is_empty() && profile::validate_name(name).is_ok()
+            && !matches!(name, "create" | "import" | "clone") => {
+            return runtime::enter(&Profile::open(name)?);
         }
         _ => return Err(format!("Invalid arguments.\n\n{HELP}").into()),
     }

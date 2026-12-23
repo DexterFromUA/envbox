@@ -136,7 +136,8 @@ impl Profile {
         // Check this shell and its ancestors. Another independent terminal
         // can still have this profile open; do not delete profiles in use.
         let active = env::var("ENVBOX_STACK").unwrap_or_default();
-        if active.split(':').any(|name| name == self.name) {
+        if env::var("ENVBOX_ACTIVE").is_ok_and(|name| name == self.name)
+            || active.split(':').any(|name| name == self.name) {
             return Err("Leave this profile (and nested shells) before deleting it.".into());
         }
         // Verify the target again and refuse any symbolic link at its root.
