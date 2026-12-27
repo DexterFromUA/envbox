@@ -54,11 +54,16 @@ fn main() -> ExitCode {
     }
 }
 
+fn profile_name(name: Option<&str>) -> Result<String> {
+    let name = name.map(str::to_owned).unwrap_or_else(runtime::active);
+    if name == "default" {
+        return Err("Specify a profile name or enter a profile first.".into());
+    }
+    Ok(name)
+}
+
 fn profile_arg(name: Option<&str>) -> Result<Profile> {
-    let active = runtime::active();
-    let name = name.or_else(|| (active != "default").then_some(active.as_str()))
-        .ok_or("Specify a profile name or enter a profile first.")?;
-    Profile::open(name)
+    Profile::open(&profile_name(name)?)
 }
 
 // Commands with a variable number of arguments accept an explicit existing
@@ -131,10 +136,17 @@ fn run(args: &[String]) -> Result<i32> {
         "list" if rest.is_empty() => {
             let active = runtime::active();
             let profiles = profile::list()?;
-            println!("{:2} {:24} {}", if active == "default" { "*" } else { "" }, "default", "(host)");
+            println!("{:2} {:24} (host)", if active == "default" { "*" } else { "" }, "default");
             for p in profiles {
+                let status = if p.check_layout().is_err() {
+                    "incomplete (check files or retry delete)"
+                } else if p.has_brew() {
+                    "brew present"
+                } else {
+                    "no brew"
+                };
                 println!("{:2} {:24} {}", if active == p.name { "*" } else { "" },
-                         p.name, if p.has_brew() { "brew present" } else { "no brew" });
+                         p.name, status);
             }
         }
         "current" if rest.is_empty() => println!("{}", runtime::active()),
@@ -188,12 +200,14 @@ fn run(args: &[String]) -> Result<i32> {
                 [name, flag] if flag == "--yes" => (Some(name.as_str()), true),
                 _ => return Err("Usage: envbox delete [name] --yes".into()),
             };
-            let p = profile_arg(name)?;
+            let p = Profile::open_marked(&profile_name(name)?)?;
             if !confirmed {
                 return Err(format!("Would delete {} including its local credentials and packages. Re-run with --yes only after closing all its sessions.", p.dir.display()).into());
             }
             let dir = p.dir.clone();
-            p.remove()?;
+            p.remove().map_err(|e| -> Error {
+                format!("Could not delete {}: {e}", dir.display()).into()
+            })?;
             println!("Deleted {}", dir.display());
         }
         // Built-in command names remain available even when a profile has that name.

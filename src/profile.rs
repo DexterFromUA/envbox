@@ -2,10 +2,14 @@
 
 use crate::{Error, Result};
 use std::{
-    env, fs,
+    env, fs, io,
     os::unix::fs::{symlink, DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
 };
+
+const MARKER: &str = ".envbox-profile";
+const MARKER_CONTENT: &str = "envbox-v1\n";
+const DELETING: &str = ".envbox-deleting";
 
 pub fn validate_name(name: &str) -> Result<()> {
     let bytes = name.as_bytes();
@@ -89,26 +93,49 @@ impl Profile {
             .filter(|opt| opt.canonicalize().is_ok_and(|path| path == exe))
             .unwrap_or(exe);
         symlink(link_target, profile.bin().join("envbox"))?;
-        fs::write(profile.dir.join(".envbox-profile"), "envbox-v1\n")?;
+        fs::write(profile.dir.join(MARKER), MARKER_CONTENT)?;
 
         Ok(profile)
     }
 
     pub fn open(name: &str) -> Result<Self> {
+        let profile = Self::open_marked(name)?;
+        profile.check_layout()?;
+        Ok(profile)
+    }
+
+    // A previous deletion may already have removed part of the layout.
+    // Only listing and deletion can work with such a profile.
+    pub fn open_marked(name: &str) -> Result<Self> {
         let profile = Self::new(name)?;
-        require_dir(&profile.dir).map_err(|e| -> Error {
+        profile.verify_marker()?;
+        Ok(profile)
+    }
+
+    fn verify_marker(&self) -> Result<()> {
+        let name = &self.name;
+        require_dir(&self.dir).map_err(|e| -> Error {
             format!("Profile '{name}' is missing or invalid: {e}").into()
         })?;
-        let marker = profile.dir.join(".envbox-profile");
-        if !fs::symlink_metadata(&marker)?.is_file()
-            || fs::read_to_string(marker)? != "envbox-v1\n"
+        let marker = self.dir.join(MARKER);
+        if !fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file())
+            || fs::read_to_string(marker)? != MARKER_CONTENT
         {
-            return Err(format!("Not an envbox profile: {}", profile.dir.display()).into());
+            return Err(format!("Not an envbox profile: {}", self.dir.display()).into());
         }
-        for path in profile.required_dirs() {
-            require_dir(&path)?;
+        Ok(())
+    }
+
+    pub fn check_layout(&self) -> Result<()> {
+        if self.dir.join(DELETING).try_exists()? {
+            return Err(format!("Deletion of '{}' was interrupted. Close its sessions and retry envbox delete {} --yes.", self.name, self.name).into());
         }
-        Ok(profile)
+        for path in self.required_dirs() {
+            require_dir(&path).map_err(|e| -> Error {
+                format!("Incomplete profile '{}': {}: {e}", self.name, path.display()).into()
+            })?;
+        }
+        Ok(())
     }
 
     pub fn home(&self) -> PathBuf { self.dir.join("home") }
@@ -140,11 +167,84 @@ impl Profile {
             || active.split(':').any(|name| name == self.name) {
             return Err("Leave this profile (and nested shells) before deleting it.".into());
         }
-        // Verify the target again and refuse any symbolic link at its root.
-        require_dir(&self.dir)?;
-        fs::remove_dir_all(&self.dir)?;
+        self.verify_marker()?;
+        let marker = self.dir.join(MARKER);
+        // An interruption can leave all required directories present but their
+        // contents only partially deleted. Keep that state out of normal use.
+        let pending = self.dir.join(DELETING);
+        match fs::OpenOptions::new().create_new(true).write(true).open(&pending) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(&pending)?.is_file() => {}
+            Err(e) => return Err(e.into()),
+        }
+        // Preserve profile identity until every other entry has been removed.
+        remove_contents(&self.dir, &self.dir)?;
+        fs::remove_file(pending)?;
+        fs::remove_file(&marker)?;
+        if let Err(error) = remove_empty_dir(&self.dir) {
+            // A file may have appeared during deletion. Never overwrite it.
+            use std::io::Write;
+            require_dir(&self.dir)?;
+            fs::OpenOptions::new().create_new(true).write(true).open(&marker)?
+                .write_all(MARKER_CONTENT.as_bytes())?;
+            return Err(format!("Cannot remove {}: {error}", self.dir.display()).into());
+        }
         Ok(())
     }
+}
+
+fn remove_contents(dir: &Path, profile_root: &Path) -> Result<()> {
+    require_dir(dir)?;
+    let entries = fs::read_dir(dir).map_err(|e| -> Error {
+        format!("Cannot read {}: {e}", dir.display()).into()
+    })?;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if dir == profile_root && (entry.file_name() == MARKER || entry.file_name() == DELETING) {
+            continue;
+        }
+        let result = if entry.file_type()?.is_dir() {
+            match fs::remove_dir_all(&path) {
+                // Descend only into the failed subtree to locate protected folders.
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    remove_contents(&path, profile_root)?;
+                    remove_empty_dir(&path)
+                }
+                other => other,
+            }
+        } else {
+            // This unlinks symbolic links, including links to host directories.
+            fs::remove_file(&path)
+        };
+        result.map_err(|e| -> Error {
+            format!("Cannot remove {}: {e}", path.display()).into()
+        })?;
+    }
+    Ok(())
+}
+
+fn remove_empty_dir(path: &Path) -> io::Result<()> {
+    let result = fs::remove_dir(path);
+    #[cfg(target_os = "macos")]
+    if let Err(error) = &result {
+        // macOS adds this ACL to folders like ~/Library and ~/Downloads.
+        // Only remove that specific rule on an empty, real directory.
+        if error.kind() == io::ErrorKind::PermissionDenied
+            && fs::symlink_metadata(path)?.is_dir()
+            && fs::read_dir(path)?.next().is_none()
+        {
+            let change = std::process::Command::new("/bin/chmod")
+                .args(["-h", "-a", "everyone deny delete"])
+                .arg(path)
+                .output()?;
+            if change.status.success() {
+                return fs::remove_dir(path);
+            }
+        }
+    }
+    result
 }
 
 pub fn list() -> Result<Vec<Profile>> {
@@ -153,7 +253,7 @@ pub fn list() -> Result<Vec<Profile>> {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
             if let Some(name) = entry.file_name().to_str() {
-                if let Ok(profile) = Profile::open(name) {
+                if let Ok(profile) = Profile::open_marked(name) {
                     profiles.push(profile);
                 }
             }
